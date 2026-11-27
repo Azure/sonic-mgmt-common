@@ -29,8 +29,6 @@ import (
 	"github.com/openconfig/ygot/ygot"
 )
 
-type ocVlanStatus = ocbinds.E_OpenconfigNetworkInstance_NetworkInstances_NetworkInstance_Vlans_Vlan_Config_Status
-
 const (
 	OC_VLANS        = "/openconfig-vlan:vlans"
 	OC_VLAN_CONFIG  = "/openconfig-vlan:vlans/vlan/config"
@@ -42,10 +40,12 @@ const (
 
 	minSonicVlanId = 2
 	maxSonicVlanId = 4094
+)
 
-	ocVlanStatusUnset     ocVlanStatus = ocbinds.OpenconfigNetworkInstance_NetworkInstances_NetworkInstance_Vlans_Vlan_Config_Status_UNSET
-	ocVlanStatusActive    ocVlanStatus = ocbinds.OpenconfigNetworkInstance_NetworkInstances_NetworkInstance_Vlans_Vlan_Config_Status_ACTIVE
-	ocVlanStatusSuspended ocVlanStatus = ocbinds.OpenconfigNetworkInstance_NetworkInstances_NetworkInstance_Vlans_Vlan_Config_Status_SUSPENDED
+const (
+	ocVlanStatusUnset = iota
+	ocVlanStatusActive
+	ocVlanStatusSuspended
 )
 
 func init() {
@@ -283,14 +283,11 @@ func vlanEntryExists(cfgDb *db.DB, vlanName string) bool {
 	return err == nil && entry.IsPopulated()
 }
 
-func vlanStatusFromAdmin(admin string) ocVlanStatus {
-	if strings.EqualFold(admin, "down") {
-		return ocVlanStatusSuspended
-	}
-	return ocVlanStatusActive
+func vlanAdminDown(admin string) bool {
+	return strings.EqualFold(admin, "down")
 }
 
-func adminStatusFromOc(status ocVlanStatus) string {
+func adminStatusFromOc(status int64) string {
 	if status == ocVlanStatusSuspended {
 		return "down"
 	}
@@ -338,7 +335,7 @@ func ocVlanDbFields(vlanId uint16, vlanObj *ocbinds.OpenconfigVlan_Vlans_Vlan, o
 	if oper == REPLACE || !exists || statusSpecified || statusLeaf {
 		admin := "up"
 		if statusSpecified {
-			admin = adminStatusFromOc(cfg.Status)
+			admin = adminStatusFromOc(int64(cfg.Status))
 		}
 		fields["admin_status"] = admin
 	}
@@ -407,7 +404,7 @@ func ocVlansYangToDbWrite(inParams XfmrParams, cfgDb *db.DB, targetUriPath strin
 			}
 		}
 		if len(delVlanMap) > 0 {
-			updateSubOpDataMap(map[db.DBNum]map[string]map[string]db.Value{
+			ocVlanUpdateSubOpDataMap(map[db.DBNum]map[string]map[string]db.Value{
 				db.ConfigDB: ocVlansDeleteResult(delVlanMap),
 			}, DELETE, inParams)
 		}
@@ -427,6 +424,20 @@ func addVlanDeleteKeys(cfgDb *db.DB, vlanName string, vlanMap map[string]db.Valu
 	}
 	vlanMap[vlanName] = db.Value{}
 	return nil
+}
+
+func ocVlanUpdateSubOpDataMap(subOpMap RedisDbMap, oper Operation, inParams XfmrParams) {
+	if inParams.subOpDataMap == nil || len(subOpMap[db.ConfigDB]) == 0 {
+		return
+	}
+	if inParams.subOpDataMap[oper] == nil {
+		inParams.subOpDataMap[oper] = &subOpMap
+		return
+	}
+	if (*inParams.subOpDataMap[oper])[db.ConfigDB] == nil {
+		(*inParams.subOpDataMap[oper])[db.ConfigDB] = make(map[string]map[string]db.Value)
+	}
+	mapCopy((*inParams.subOpDataMap[oper])[db.ConfigDB], subOpMap[db.ConfigDB])
 }
 
 func ocVlansDeleteResult(vlanMap map[string]db.Value) map[string]map[string]db.Value {
@@ -463,7 +474,7 @@ func ocVlansYangToDbDelete(inParams XfmrParams, cfgDb *db.DB, targetUriPath stri
 					},
 				},
 			}
-			updateSubOpDataMap(subOpMap, UPDATE, inParams)
+			ocVlanUpdateSubOpDataMap(subOpMap, UPDATE, inParams)
 		}
 		return map[string]map[string]db.Value{}, nil
 	}
@@ -528,7 +539,10 @@ func fillOcVlanConfig(cfg *ocbinds.OpenconfigVlan_Vlans_Vlan_Config, vlanName st
 		if entry.Field != nil {
 			admin = entry.Field["admin_status"]
 		}
-		cfg.Status = vlanStatusFromAdmin(admin)
+		cfg.Status = ocVlanStatusActive
+		if vlanAdminDown(admin) {
+			cfg.Status = ocVlanStatusSuspended
+		}
 	}
 }
 
@@ -546,7 +560,10 @@ func fillOcVlanState(st *ocbinds.OpenconfigVlan_Vlans_Vlan_State, vlanName strin
 		if entry.Field != nil {
 			admin = entry.Field["admin_status"]
 		}
-		st.Status = vlanStatusFromAdmin(admin)
+		st.Status = ocVlanStatusActive
+		if vlanAdminDown(admin) {
+			st.Status = ocVlanStatusSuspended
+		}
 	}
 }
 
