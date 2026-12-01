@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -109,22 +110,17 @@ func (app *PlatformApp) doGetFaults(stateDb *db.DB) (int, error) {
 		remediationIndex = &value
 	}
 
-	componentKey := faultKeyPattern(component)
-	symptomKey := faultKeyPattern(symptom)
-	if component == "*" {
+	var keys []db.Key
+	if component == "*" || symptom == "*" {
 		// Discover keys once and filter the decoded identities before reading rows.
-		symptomKey = "*"
+		keys, err = platformHealthzKeys(stateDb, &platformFaultTableSpec, db.Key{Comp: []string{faultKeyPattern(component), "*"}})
+	} else if !stateDb.IsOpen() {
+		err = tlerr.TranslibDBConnectionReset{}
+	} else {
+		keys = platformFaultKeys(component, symptom)
 	}
-	keys, err := platformHealthzKeys(stateDb, &platformFaultTableSpec, db.Key{Comp: []string{componentKey, symptomKey}})
 	if err != nil {
 		return 0, fmt.Errorf("FAULT_INFO keys get failed: %w", err)
-	}
-	if component != "*" && symptom != "*" {
-		// Accept either of the qualified identity spellings allowed in fault rows.
-		keys = append([]db.Key{
-			{Comp: []string{componentKey, encodeFaultKeyComponent(platformFaultModulePrefix + ":" + symptom)}},
-			{Comp: []string{componentKey, encodeFaultKeyComponent(platformFaultModule + ":" + symptom)}},
-		}, keys...)
 	}
 
 	rows := make([]platformFaultRow, 0, len(keys))
@@ -282,6 +278,19 @@ func faultKeyPattern(value string) string {
 		return value
 	}
 	return encodeFaultKeyComponent(value)
+}
+
+func platformFaultKeys(component, symptom string) []db.Key {
+	component = faultKeyPattern(component)
+	if symptom == "*" {
+		return []db.Key{{Comp: []string{component, "*"}}}
+	}
+	// Prefer the canonical row if more than one spelling exists.
+	return []db.Key{
+		{Comp: []string{component, encodeFaultKeyComponent(platformFaultModulePrefix + ":" + symptom)}},
+		{Comp: []string{component, encodeFaultKeyComponent(platformFaultModule + ":" + symptom)}},
+		{Comp: []string{component, encodeFaultKeyComponent(symptom)}},
+	}
 }
 
 func decodeFaultKeyComponent(value string) (string, error) {
@@ -533,17 +542,17 @@ func (app *PlatformApp) translateFaultSubscribe(req translateSubRequest) (transl
 		return translateSubResponse{}, err
 	}
 
-	info := &notificationAppInfo{
-		dbno:                db.StateDB,
-		table:               &platformFaultTableSpec,
-		key:                 &db.Key{Comp: []string{faultKeyPattern(component), faultKeyPattern(symptom)}},
-		path:                subscribePath,
-		handlerFunc:         processPlatformFaultOnChange,
-		isOnChangeSupported: true,
-		pType:               OnChange,
-	}
-	faultResponse := translateSubResponse{
-		ntfAppInfoTrgt: []*notificationAppInfo{info},
+	var faultResponse translateSubResponse
+	for _, key := range platformFaultKeys(component, symptom) {
+		faultResponse.ntfAppInfoTrgt = append(faultResponse.ntfAppInfoTrgt, &notificationAppInfo{
+			dbno:                db.StateDB,
+			table:               &platformFaultTableSpec,
+			key:                 &key,
+			path:                subscribePath,
+			handlerFunc:         processPlatformFaultOnChange,
+			isOnChangeSupported: true,
+			pType:               OnChange,
+		})
 	}
 	if normalizePlatformSchemaPath(targetPath) == platformHealthzPath || strings.HasPrefix(
 		normalizePlatformSchemaPath(targetPath), platformFaultPath,
@@ -627,18 +636,32 @@ func processPlatformFaultOnChange(ctx *apis.NotificationContext, sender apis.Not
 		if util.StripModulePrefix(elem.Name) != "remediation" {
 			continue
 		}
+		leaf := util.StripModulePrefix(ctx.Path.Elem[len(ctx.Path.Elem)-1].Name)
+		count := max(oldCount, newCount)
+		changed := func(index int) bool {
+			if index >= oldCount || index >= newCount {
+				return true
+			}
+			return leaf != "index" && leaf != "target" && oldFault.repairActions[index] != newFault.repairActions[index]
+		}
 		if value := elem.Key["index"]; value != "" && value != "*" {
 			index, err := strconv.ParseUint(value, 10, 64)
-			if err == nil && (index < uint64(oldCount) || index < uint64(newCount)) {
+			if err == nil && index < uint64(count) && changed(int(index)) {
 				notify(ctx.Path, index < uint64(newCount))
 			}
 			return
 		}
-		for index := 0; index < oldCount || index < newCount; index++ {
+		for index := 0; index < count; index++ {
+			if !changed(index) {
+				continue
+			}
 			resolved := path.Clone(ctx.Path)
 			path.SetKeyAt(resolved, i, "index", strconv.Itoa(index))
 			notify(resolved, index < newCount)
 		}
+		return
+	}
+	if oldErr == nil && newErr == nil && !platformFaultSubscribedValueChanged(ctx.Path, oldFault, newFault) {
 		return
 	}
 	prefix, relative := notify(ctx.Path, newErr == nil)
@@ -659,6 +682,39 @@ func processPlatformFaultOnChange(ctx *apis.NotificationContext, sender apis.Not
 			deleted = append(deleted, "/remediation[index="+strconv.Itoa(index)+"]")
 		}
 		sender.Send(&apis.Notification{Path: parent, Delete: deleted})
+	}
+}
+
+func platformFaultSubscribedValueChanged(subscribePath *gnmi.Path, oldFault, newFault *platformFault) bool {
+	statusChanged := oldFault.status != newFault.status
+	originChanged := oldFault.originTime != newFault.originTime
+	detectionChanged := oldFault.lastDetectionTime != newFault.lastDetectionTime
+	occurrencesChanged := oldFault.occurrences != newFault.occurrences
+	descriptionChanged := oldFault.description != newFault.description
+	stateChanged := statusChanged || originChanged || detectionChanged || occurrencesChanged || descriptionChanged
+	leaf := ""
+	if elems := subscribePath.GetElem(); len(elems) != 0 {
+		leaf = util.StripModulePrefix(elems[len(elems)-1].Name)
+	}
+	switch leaf {
+	case "status":
+		return statusChanged
+	case "origin-time":
+		return originChanged
+	case "last-detection-time":
+		return detectionChanged
+	case "counters", "occurrences":
+		return occurrencesChanged
+	case "description":
+		return descriptionChanged
+	case "symptom":
+		return false // The valid rows have the same Redis key.
+	case "state":
+		return stateChanged
+	case "remediations":
+		return !slices.Equal(oldFault.repairActions, newFault.repairActions)
+	default:
+		return stateChanged || !slices.Equal(oldFault.repairActions, newFault.repairActions)
 	}
 }
 

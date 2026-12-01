@@ -58,12 +58,15 @@ func TestPlatformCommonAppOwnership(t *testing.T) {
 
 func TestPlatformCommonAppQualifiedSubscriptions(t *testing.T) {
 	app := &CommonApp{}
-	for _, target := range []struct{ uri, table string }{
-		{"/openconfig-platform:components/openconfig-platform:component[name=PSU0]/openconfig-platform-healthz:healthz/openconfig-platform-healthz:state", "COMPONENT_HEALTH_INFO"},
-		{"/openconfig-platform:components/component[name=PSU0]/healthz/faults/fault[symptom=SYMPTOM_UNKNOWN]", "FAULT_INFO"},
+	for _, target := range []struct {
+		uri, table   string
+		mappingCount int
+	}{
+		{"/openconfig-platform:components/openconfig-platform:component[name=PSU0]/openconfig-platform-healthz:healthz/openconfig-platform-healthz:state", "COMPONENT_HEALTH_INFO", 1},
+		{"/openconfig-platform:components/component[name=PSU0]/healthz/faults/fault[symptom=SYMPTOM_UNKNOWN]", "FAULT_INFO", 3},
 	} {
 		response, err := app.translateSubscribe(translateSubRequest{path: target.uri})
-		if err != nil || len(response.ntfAppInfoTrgt) != 1 {
+		if err != nil || len(response.ntfAppInfoTrgt) != target.mappingCount {
 			t.Fatalf("translate %q: %+v, %v", target.uri, response, err)
 		}
 		info := response.ntfAppInfoTrgt[0]
@@ -280,6 +283,9 @@ func TestPlatformWildcardComponentInitialSync(t *testing.T) {
 					t.Fatal(err)
 				}
 				update := resp.Path + string(payload)
+				if strings.Contains(update, "dldd-sync-test") && strings.Contains(update, "UNHEALTHY") {
+					t.Fatalf("wildcard inventory sync duplicated Healthz data: %s", update)
+				}
 				faultSeen = faultSeen || (strings.Contains(update, faultOnly) && strings.Contains(update, symptom))
 				healthSeen = healthSeen || (strings.Contains(update, healthOnly) && strings.Contains(update, "UNHEALTHY"))
 				inventorySeen = inventorySeen || (strings.Contains(update, mixed) && strings.Contains(update, "dldd-sync-test"))

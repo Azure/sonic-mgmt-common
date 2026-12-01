@@ -68,7 +68,7 @@ func (app *CommonApp) platformHealthzApp(root *ygot.GoStruct) *PlatformApp {
 // state to parent requests. A projected component may have no inventory row in
 // the upstream component tables, so its valid state can satisfy a NotFound.
 func (app *CommonApp) composePlatformHealthz(root *ygot.GoStruct, dbs [db.MaxDB]*db.DB, qParams transformer.QueryParams, empty bool, err error) (bool, error) {
-	if !isPlatformHealthzParentURI(app.pathInfo.Path) || (err != nil && !tlerr.IsNotFound(err)) {
+	if app.skipPlatformHealthz || !isPlatformHealthzParentURI(app.pathInfo.Path) || (err != nil && !tlerr.IsNotFound(err)) {
 		return empty, err
 	}
 	platform := app.platformHealthzApp(root)
@@ -105,11 +105,6 @@ func (app *CommonApp) translateSubscribe(req translateSubRequest) (translateSubR
 		return healthz, nil
 	}
 	if NewPathInfo(req.path).Var("name") == "*" && len(response.ntfAppInfoTrgt) > 0 {
-		if req.mode == Sample {
-			// Sample reads only targets. Include components absent from inventory.
-			response.ntfAppInfoTrgt = append(response.ntfAppInfoTrgt, healthz.ntfAppInfoTrgtChlds...)
-			return response, nil
-		}
 		scansInventory := true
 		for _, target := range response.ntfAppInfoTrgt {
 			if target.isNonDB() || target.isDataSrcDynamic || !target.isOnChangeSupported || target.pType == Sample {
@@ -117,8 +112,11 @@ func (app *CommonApp) translateSubscribe(req translateSubRequest) (translateSubR
 				break
 			}
 		}
-		if scansInventory {
-			// These tables can contain components absent from the inventory scan.
+		if req.mode == Sample || scansInventory {
+			// Read DLDD tables once through their targets, including components absent from inventory.
+			for _, target := range response.ntfAppInfoTrgt {
+				target.skipPlatformHealthz = true
+			}
 			response.ntfAppInfoTrgt = append(response.ntfAppInfoTrgt, healthz.ntfAppInfoTrgtChlds...)
 			return response, nil
 		}

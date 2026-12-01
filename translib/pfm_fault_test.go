@@ -606,16 +606,19 @@ func TestPlatformFullyQualifiedSubscribeRouting(t *testing.T) {
 	const component = "DLDD_FIXES_Fx9N09b"
 	for _, test := range []struct {
 		name, uri, table string
+		mappingCount     int
 	}{
 		{
-			name:  "qualified fault path",
-			uri:   "/openconfig-platform:components/openconfig-platform:component[name=DLDD_FIXES_Fx9N09b]/openconfig-platform-healthz:healthz/openconfig-platform-healthz-fault:faults/openconfig-platform-healthz-fault:fault[symptom=SYMPTOM_UNKNOWN]",
-			table: "FAULT_INFO",
+			name:         "qualified fault path",
+			uri:          "/openconfig-platform:components/openconfig-platform:component[name=DLDD_FIXES_Fx9N09b]/openconfig-platform-healthz:healthz/openconfig-platform-healthz-fault:faults/openconfig-platform-healthz-fault:fault[symptom=SYMPTOM_UNKNOWN]",
+			table:        "FAULT_INFO",
+			mappingCount: 3,
 		},
 		{
-			name:  "qualified aggregate path",
-			uri:   "/openconfig-platform:components/openconfig-platform:component[name=DLDD_FIXES_Fx9N09b]/openconfig-platform-healthz:healthz/openconfig-platform-healthz:state/openconfig-platform-healthz:status",
-			table: "COMPONENT_HEALTH_INFO",
+			name:         "qualified aggregate path",
+			uri:          "/openconfig-platform:components/openconfig-platform:component[name=DLDD_FIXES_Fx9N09b]/openconfig-platform-healthz:healthz/openconfig-platform-healthz:state/openconfig-platform-healthz:status",
+			table:        "COMPONENT_HEALTH_INFO",
+			mappingCount: 1,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -633,10 +636,10 @@ func TestPlatformFullyQualifiedSubscribeRouting(t *testing.T) {
 			}
 			app := &PlatformApp{}
 			mapping, err := app.translateSubscribe(translateSubRequest{path: uri})
-			if err != nil || len(mapping.ntfAppInfoTrgt) != 1 {
+			if err != nil || len(mapping.ntfAppInfoTrgt) != test.mappingCount {
 				t.Fatalf("translate qualified subscription = %+v, %v", mapping, err)
 			}
-			info := mapping.ntfAppInfoTrgt[0]
+			info := mapping.ntfAppInfoTrgt[test.mappingCount-1]
 			if info.dbno != db.StateDB || info.table == nil || info.table.Name != test.table ||
 				!info.isOnChangeSupported || info.pType != OnChange || info.handlerFunc == nil {
 				t.Fatalf("qualified path lost ON_CHANGE mapping: %+v", info)
@@ -759,19 +762,25 @@ func TestTranslateFaultSubscribe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("translateFaultSubscribe failed: %v", err)
 	}
-	if len(response.ntfAppInfoTrgt) != 1 {
-		t.Fatalf("target mapping count = %d, want 1", len(response.ntfAppInfoTrgt))
+	if len(response.ntfAppInfoTrgt) != 3 {
+		t.Fatalf("target mapping count = %d, want 3", len(response.ntfAppInfoTrgt))
 	}
-	info := response.ntfAppInfoTrgt[0]
-	if info.table == nil || info.table.Name != "FAULT_INFO" || info.table.CompCt != 2 || info.dbno != db.StateDB {
-		t.Fatalf("unexpected subscription mapping: %+v", info)
-	}
-	if info.key == nil || info.key.Len() != 2 ||
-		info.key.Get(0) != "PSU%2B0%3AA" || info.key.Get(1) != "SYMPTOM_OVER_THRESHOLD" {
-		t.Fatalf("unexpected subscription key mapping: %+v", info.key)
-	}
-	if !info.isOnChangeSupported || info.pType != OnChange || info.handlerFunc == nil {
-		t.Fatalf("subscription is not configured for on-change: %+v", info)
+	for index, symptomKey := range []string{
+		"oc-platform-healthz-fault%3ASYMPTOM_OVER_THRESHOLD",
+		"openconfig-platform-healthz-fault%3ASYMPTOM_OVER_THRESHOLD",
+		"SYMPTOM_OVER_THRESHOLD",
+	} {
+		info := response.ntfAppInfoTrgt[index]
+		if info.table == nil || info.table.Name != "FAULT_INFO" || info.table.CompCt != 2 || info.dbno != db.StateDB {
+			t.Fatalf("unexpected subscription mapping: %+v", info)
+		}
+		if info.key == nil || info.key.Len() != 2 ||
+			info.key.Get(0) != "PSU%2B0%3AA" || info.key.Get(1) != symptomKey {
+			t.Fatalf("unexpected subscription key mapping: %+v, want symptom %s", info.key, symptomKey)
+		}
+		if !info.isOnChangeSupported || info.pType != OnChange || info.handlerFunc == nil {
+			t.Fatalf("subscription is not configured for on-change: %+v", info)
+		}
 	}
 
 	qualifiedResponse, err := app.translateFaultSubscribe(translateSubRequest{

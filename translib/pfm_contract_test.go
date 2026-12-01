@@ -29,6 +29,7 @@ import (
 	"github.com/Azure/sonic-mgmt-common/translib/ocbinds"
 	"github.com/Azure/sonic-mgmt-common/translib/path"
 	"github.com/Azure/sonic-mgmt-common/translib/tlerr"
+	"github.com/Workiva/go-datastructures/queue"
 	"github.com/openconfig/ygot/ygot"
 )
 
@@ -222,6 +223,7 @@ func TestPlatformWildcardRemediationNotificationContract(t *testing.T) {
 			}{
 				{name: "initial", diff: apis.EntryDiff{NewValue: two, EntryCreated: true}, updates: 2},
 				{name: "changed", diff: apis.EntryDiff{OldValue: one, NewValue: two}, updates: 2},
+				{name: "unchanged", diff: apis.EntryDiff{OldValue: two, NewValue: two}},
 				{name: "shorter", diff: apis.EntryDiff{OldValue: two, NewValue: one}, updates: 1, deletes: 1},
 				{name: "empty", diff: apis.EntryDiff{OldValue: two, NewValue: empty}, deletes: 2},
 				{name: "deleted", diff: apis.EntryDiff{OldValue: two, EntryDeleted: true}, deletes: 2},
@@ -253,6 +255,154 @@ func TestPlatformWildcardRemediationNotificationContract(t *testing.T) {
 	}
 }
 
+func TestPlatformFaultOnChangeUsesWatchedProjection(t *testing.T) {
+	before := validPlatformFaultEntry()
+	after := validPlatformFaultEntry()
+	after.Field["healthz_artifact_id"] = "artifact-1"
+	const base = "/openconfig-platform:components/component[name=*]/healthz/faults/fault[symptom=*]"
+	key := db.Key{Comp: []string{"PSU0", "SYMPTOM_OVER_THRESHOLD"}}
+	for _, suffix := range []string{"", "/state/status", "/remediations/remediation[index=*]/state/action"} {
+		subscribePath, err := ygot.StringToStructuredPath(base + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender := &recordingNotificationSender{}
+		diff := apis.EntryDiff{OldValue: before, NewValue: after}
+		processPlatformFaultOnChange(&apis.NotificationContext{Path: subscribePath, Key: &key, EntryDiff: diff}, sender)
+		if len(sender.notifications) != 0 {
+			t.Errorf("metadata change replayed %s: %+v", suffix, sender.notifications)
+		}
+	}
+
+	diff := apis.EntryDiff{OldValue: before, NewValue: after}
+	after.Field["description"] = "Changed visible fault description"
+	for _, test := range []struct {
+		leaf string
+		want int
+	}{{"description", 1}, {"status", 0}} {
+		subscribePath, err := ygot.StringToStructuredPath(base + "/state/" + test.leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender := &recordingNotificationSender{}
+		processPlatformFaultOnChange(&apis.NotificationContext{Path: subscribePath, Key: &key, EntryDiff: diff}, sender)
+		if got := len(sender.notifications); got != test.want {
+			t.Errorf("%s notifications = %d, want %d", test.leaf, got, test.want)
+		}
+	}
+}
+
+func TestPlatformSampleUsesKeyedSiblingPrefixes(t *testing.T) {
+	base := seedPlatformHealthzContractRows(t)
+	const component = "DLDD_healthz_contract_test"
+	const threshold = "SYMPTOM_OVER_THRESHOLD"
+	const unknown = "SYMPTOM_UNKNOWN"
+	secondKey := db.Key{Comp: []string{component, unknown}}
+	stateDB := getStateDB()
+	if stateDB == nil {
+		t.Fatal("STATE_DB unavailable")
+	}
+	defer stateDB.DeleteDB()
+	second := validPlatformFaultEntry()
+	second.Field["component_name"] = component
+	second.Field["symptom"] = unknown
+	if err := stateDB.SetEntry(&platformFaultTableSpec, secondKey, second); err != nil {
+		t.Fatal(err)
+	}
+	defer stateDB.DeleteEntry(&platformFaultTableSpec, secondKey)
+
+	fault := base + "/faults/fault[symptom=" + threshold + "]"
+	other := base + "/faults/fault[symptom=" + unknown + "]"
+	remediation := fault + "/remediations/remediation"
+	session := NewSubscribeSession()
+	defer session.Close()
+	check := func(uri string, want map[string]string) {
+		t.Helper()
+		q := queue.NewPriorityQueue(1, false)
+		if err := Stream(SubscribeRequest{Paths: []string{uri}, Q: q, Session: session}); err != nil {
+			t.Fatal(err)
+		}
+		items, err := q.Get(q.Len())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != len(want)+1 || !items[len(items)-1].(*SubscribeResponse).SyncComplete {
+			t.Fatalf("Stream(%s) returned %d entries, want %d updates and sync", uri, len(items), len(want))
+		}
+		for _, item := range items[:len(items)-1] {
+			response := item.(*SubscribeResponse)
+			value, ok := want[response.Path]
+			if !ok || response.Update == nil || len(response.Delete) != 0 {
+				t.Fatalf("Stream(%s) returned unexpected response: %+v", uri, response)
+			}
+			payload, err := dumpIetfJson(response.Update)
+			if err != nil || !strings.Contains(string(payload), value) {
+				t.Fatalf("Stream(%s) returned wrong value at %s: %s, %v", uri, response.Path, payload, err)
+			}
+			delete(want, response.Path)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		check(base+"/faults/fault[symptom=*]", map[string]string{fault: threshold, other: unknown})
+		check(remediation+"[index=*]", map[string]string{
+			remediation + "[index=0]": "ACTION_RESEAT",
+			remediation + "[index=1]": "ACTION_REPLACE",
+		})
+	}
+	if err := stateDB.DeleteEntry(&platformFaultTableSpec, secondKey); err != nil {
+		t.Fatal(err)
+	}
+	check(base+"/faults/fault[symptom=*]", map[string]string{fault: threshold})
+	first := validPlatformFaultEntry()
+	first.Field["component_name"] = component
+	if err := stateDB.SetEntry(&platformFaultTableSpec, db.Key{Comp: []string{component, threshold}}, first); err != nil {
+		t.Fatal(err)
+	}
+	check(remediation+"[index=*]", map[string]string{remediation + "[index=0]": "ACTION_RESEAT"})
+}
+
+func TestPlatformExactSubscriptionAcceptsQualifiedFaultRows(t *testing.T) {
+	const component = "DLDD_qualified_fault_test"
+	const symptom = "SYMPTOM_OVER_THRESHOLD"
+	const base = "/openconfig-platform:components/component[name=" + component + "]/healthz/faults"
+	stateDB := getStateDB()
+	if stateDB == nil {
+		t.Fatal("STATE_DB unavailable")
+	}
+	defer stateDB.DeleteDB()
+	for _, stored := range []string{symptom, platformFaultModulePrefix + ":" + symptom, platformFaultModule + ":" + symptom} {
+		t.Run(stored, func(t *testing.T) {
+			key := db.Key{Comp: []string{component, encodeFaultKeyComponent(stored)}}
+			row := validPlatformFaultEntry()
+			row.Field["component_name"] = component
+			row.Field["symptom"] = stored
+			if err := stateDB.SetEntry(&platformFaultTableSpec, key, row); err != nil {
+				t.Fatal(err)
+			}
+			defer stateDB.DeleteEntry(&platformFaultTableSpec, key)
+
+			const uri = base + "/fault[symptom=" + symptom + "]/state/status"
+			if _, err := Get(GetRequest{Path: uri}); err != nil {
+				t.Fatal(err)
+			}
+			stop := make(chan struct{})
+			defer close(stop)
+			q := queue.NewPriorityQueue(1, false)
+			if err := Subscribe(SubscribeRequest{Paths: []string{uri}, Q: q, Stop: stop}); err != nil {
+				t.Fatal(err)
+			}
+			items, err := q.Get(q.Len())
+			if err != nil || len(items) != 2 || !items[1].(*SubscribeResponse).SyncComplete {
+				t.Fatalf("expected one initial update and sync for %s: %v, %v", stored, items, err)
+			}
+			update := items[0].(*SubscribeResponse)
+			if update.Path != base+"/fault[symptom="+symptom+"]/state" || update.Update == nil {
+				t.Fatalf("qualified fault row produced unexpected response: %+v", update)
+			}
+		})
+	}
+}
+
 func TestPlatformRemediationRemovalContract(t *testing.T) {
 	two := validPlatformFaultEntry()
 	two.Field["repair_actions"] = `[{"action":"ACTION_RESEAT"},{"action":"ACTION_REPLACE"}]`
@@ -267,7 +417,7 @@ func TestPlatformRemediationRemovalContract(t *testing.T) {
 		{suffix: "/remediations/remediation[index=1]/state/action", deletes: 1},
 		{suffix: "/remediations", updates: 1, deletes: 1},
 		{updates: 1, deletes: 1},
-		{suffix: "/state", updates: 1},
+		{suffix: "/state"},
 	} {
 		subscribePath, err := ygot.StringToStructuredPath(faultPath + test.suffix)
 		if err != nil {
