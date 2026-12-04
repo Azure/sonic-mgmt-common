@@ -15,7 +15,7 @@ require (
 	github.com/openconfig/ygot v0.7.1
 	github.com/philopon/go-toposort v0.0.0-20170620085441-9be86dbd762f
 	github.com/pkg/profile v1.7.0
-	github.com/redis/go-redis/v9 v9.24.0
+	github.com/redis/go-redis/v9 v9.24.1
 	golang.org/x/text v0.44.0
 	google.golang.org/grpc v1.85.0
 	inet.af/netaddr v0.0.0-20230525184311-b8eac61e914a
